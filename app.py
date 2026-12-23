@@ -1,13 +1,17 @@
-from flask import Flask, request, render_template_string
-from pynput.keyboard import Controller
-from werkzeug.serving import WSGIRequestHandler
 import logging
+import socket
+import threading
+from flask import Flask, request
+from pynput.keyboard import Controller
 
-WSGIRequestHandler.protocol_version = "HTTP/1.1"
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
 
 app = Flask(__name__)
 kb = Controller()
+kb_lock = threading.Lock()
+VALID_KEYS = frozenset({'W', 'w', 'S', 's', '0', 'A', 'a', 'D', 'd', 'c', ' '})
+last_sid = None
+last_seq = 0
 
 HTML = """
 <!DOCTYPE html>
@@ -17,15 +21,15 @@ HTML = """
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
     <title>Zero-Lag RC</title>
     <style>
-        * { box-sizing: border-box; user-select: none; -webkit-user-select: none; touch-action: none; }
-        body { margin: 0; background: #111; color: white; font-family: sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+        * { box-sizing: border-box; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
+        body { margin: 0; background: #111; color: white; font-family: sans-serif; display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
         #top { display: flex; justify-content: space-between; align-items: center; padding: 10px 20px; background: #222; }
-        #stopBtn { padding: 10px 24px; font-size: 16px; font-weight: bold; background: #ff1744; color: white; border: none; border-radius: 8px; }
-        #pads { display: flex; flex: 1; justify-content: space-around; align-items: center; padding: 10px; }
+        #stopBtn { padding: 10px 24px; font-size: 16px; font-weight: bold; background: #ff1744; color: white; border: none; border-radius: 8px; cursor: pointer; }
+        #pads { display: flex; flex: 1; justify-content: space-around; align-items: center; gap: 16px; padding: 10px; }
         .pad-wrap { display: flex; flex-direction: column; align-items: center; }
         .pad-title { margin-bottom: 10px; font-weight: bold; color: #aaa; font-size: 14px; }
-        #throttlePad { width: 120px; height: 250px; background: #2a2a2a; border: 3px solid #444; border-radius: 20px; position: relative; }
-        #steerPad { width: 250px; height: 120px; background: #2a2a2a; border: 3px solid #444; border-radius: 20px; position: relative; }
+        #throttlePad { width: min(120px, 28vw); height: min(250px, 55dvh); background: #2a2a2a; border: 3px solid #444; border-radius: 20px; position: relative; }
+        #steerPad { width: min(250px, 56vw); height: min(120px, 28dvh); background: #2a2a2a; border: 3px solid #444; border-radius: 20px; position: relative; }
         .knob { width: 65px; height: 65px; background: #00e676; border-radius: 50%; position: absolute; transform: translate(-50%, -50%); pointer-events: none; }
     </style>
 </head>
@@ -50,18 +54,41 @@ HTML = """
         const tPad = document.getElementById('throttlePad'), tKnob = document.getElementById('tKnob');
         const sPad = document.getElementById('steerPad'), sKnob = document.getElementById('sKnob');
 
+        const sid = Math.random().toString(36).slice(2, 10);
+        let seq = 0;
         let curDrive = '0', curSteer = 'c';
         let tPointerId = null, sPointerId = null;
 
-        // 구동+조향 상태를 세트로 묶어서 즉시 전송 (한쪽이 씹히는 현상 원천 차단)
-        function syncState(forceCmd = null) {
-            const payload = forceCmd ? forceCmd : (curDrive + curSteer);
-            fetch('/cmd?k=' + encodeURIComponent(payload)).catch(() => {});
-            status.innerText = `구동: [${curDrive}] / 조향: [${curSteer}]`;
+        function setStatus(text, ok = true) {
+            status.style.color = ok ? '#00e676' : '#ff5252';
+            status.innerText = text;
+        }
+
+        // 구동+조향 상태를 세트로 묶어서 즉시 전송 (한쪽 씹힘·순서 역전 방지)
+        function syncState(forceCmd = null, urgent = false) {
+            const payload = forceCmd ?? (curDrive + curSteer);
+            const s = ++seq;
+            setStatus(`구동: [${curDrive}] / 조향: [${curSteer}]`);
+            fetch(`/cmd?k=${encodeURIComponent(payload)}&sid=${sid}&s=${s}`, {
+                cache: 'no-store',
+                keepalive: urgent
+            }).then((res) => {
+                if (!res.ok) setStatus('서버 응답 오류', false);
+            }).catch(() => {
+                setStatus('연결 끊김', false);
+            });
+        }
+
+        function emergencyStop() {
+            tPointerId = null; sPointerId = null;
+            tKnob.style.top = '50%'; sKnob.style.left = '50%';
+            curDrive = '0'; curSteer = 'c';
+            syncState(' ', true);
         }
 
         // 1. 엑셀 패드 (Pointer 이벤트로 손가락 개별 락온)
         tPad.addEventListener('pointerdown', (e) => {
+            if (tPointerId !== null || (e.button && e.button !== 0)) return;
             tPointerId = e.pointerId;
             tPad.setPointerCapture(e.pointerId);
             moveThrottle(e);
@@ -79,6 +106,7 @@ HTML = """
         }
         tPad.addEventListener('pointerup', endThrottle);
         tPad.addEventListener('pointercancel', endThrottle);
+        tPad.addEventListener('lostpointercapture', endThrottle);
 
         function moveThrottle(e) {
             const rect = tPad.getBoundingClientRect();
@@ -99,8 +127,9 @@ HTML = """
             }
         }
 
-        // 2. 조향 패드 (손 떼는 순간 무조건 'c' 2연타 발사)
+        // 2. 조향 패드 (손 떼는 순간 즉시 'c' 복귀)
         sPad.addEventListener('pointerdown', (e) => {
+            if (sPointerId !== null || (e.button && e.button !== 0)) return;
             sPointerId = e.pointerId;
             sPad.setPointerCapture(e.pointerId);
             moveSteer(e);
@@ -118,6 +147,7 @@ HTML = """
         }
         sPad.addEventListener('pointerup', endSteer);
         sPad.addEventListener('pointercancel', endSteer);
+        sPad.addEventListener('lostpointercapture', endSteer);
 
         function moveSteer(e) {
             const rect = sPad.getBoundingClientRect();
@@ -137,10 +167,15 @@ HTML = """
             }
         }
 
-        document.getElementById('stopBtn').addEventListener('pointerdown', () => {
-            tKnob.style.top = '50%'; sKnob.style.left = '50%';
-            curDrive = '0'; curSteer = 'c';
-            syncState(' ');
+        document.getElementById('stopBtn').addEventListener('pointerdown', emergencyStop);
+        function stopIfActive() {
+            if (curDrive !== '0' || curSteer !== 'c' || tPointerId !== null || sPointerId !== null) {
+                emergencyStop();
+            }
+        }
+        window.addEventListener('blur', stopIfActive);
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) stopIfActive();
         });
     </script>
 </body>
@@ -149,15 +184,36 @@ HTML = """
 
 @app.route('/')
 def index():
-    return render_template_string(HTML)
+    return HTML
 
 @app.route('/cmd')
 def cmd():
-    for k in request.args.get('k', ''):
-        if k in ['W', 'w', 'S', 's', '0', 'A', 'a', 'D', 'd', 'c', ' ']:
-            kb.press(k)
-            kb.release(k)
-    return "", 204
+    global last_sid, last_seq
+    keys = request.args.get('k', '')[:8]
+    sid = request.args.get('sid')
+    seq = request.args.get('s', type=int)
+
+    with kb_lock:
+        if sid is not None and seq is not None:
+            if sid == last_sid and seq <= last_seq:
+                return "", 204, {"Cache-Control": "no-store"}
+            last_sid = sid
+            last_seq = seq
+        for k in keys:
+            if k in VALID_KEYS:
+                kb.press(k)
+                kb.release(k)
+    return "", 204, {"Cache-Control": "no-store"}
+
+def get_local_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
 
 if __name__ == '__main__':
+    ip = get_local_ip()
+    print(f"Zero-Lag RC 서버 실행 중: http://{ip}:5000 (로컬: http://127.0.0.1:5000)")
     app.run(host='0.0.0.0', port=5000, threaded=True)
